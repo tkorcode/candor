@@ -60,9 +60,9 @@ function candor(args, opts = {}) {
   });
 }
 
-/** Starts a long `candor run` or `candor restart`, keeping its output in the log. */
+/** Starts a long `candor run` or `candor restart`, keeping its output in the log. It gets a process group of its own, so it can be stopped with its daemon and its worker. */
 function drive(args) {
-  const child = spawn(process.execPath, [BIN, ...args], { env: runEnv(), stdio: ["ignore", "pipe", "pipe"] });
+  const child = spawn(process.execPath, [BIN, ...args], { env: runEnv(), stdio: ["ignore", "pipe", "pipe"], detached: true });
   job.child = child;
   job.phase = "running";
   child.stdout.on("data", (d) => say(String(d)));
@@ -117,6 +117,39 @@ async function daemon(method, path, body) {
   return callDaemon({ socket: socketPath(HOME), method, path, ...(body ? { body } : {}), headers: { "x-candor-operator": key }, timeoutMs: 300000 });
 }
 
+const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Stops the running `candor run` or `candor restart` before a restart, with its daemon and its worker, and waits until
+ * all of them are gone. Otherwise the old run stops the daemon the new branch has just connected to.
+ */
+async function stopChild() {
+  const child = job.child;
+  if (!child) return;
+  // The old child no longer ends the job when it closes: a new branch takes over.
+  job.child = null;
+  const closed = child.exitCode !== null || child.signalCode !== null ? Promise.resolve() : new Promise((r) => child.once("close", r));
+  const signal = (name) => {
+    try {
+      process.kill(-child.pid, name);
+    } catch {
+      // The group is already gone.
+    }
+  };
+  signal("SIGTERM");
+  const ended = await Promise.race([closed.then(() => true), pause(10000).then(() => false)]);
+  if (!ended) {
+    signal("SIGKILL");
+    await Promise.race([closed, pause(5000)]);
+  }
+  // Wait until no daemon answers on the socket, so the new branch starts its own.
+  for (let i = 0; i < 50; i++) {
+    const up = await callDaemon({ socket: socketPath(HOME), method: "GET", path: "/state", timeoutMs: 1000 }).then(() => true, () => false);
+    if (!up) return;
+    await pause(200);
+  }
+}
+
 async function act(body) {
   const kind = String(body.kind ?? "");
   if (kind === "approve") {
@@ -136,10 +169,7 @@ async function act(body) {
   if (kind === "restart") {
     const from = String(body.from ?? "");
     if (!/^[A-Z][0-9]{1,3}$/.test(from)) throw new Error("The checkpoint id is not valid.");
-    if (job.child) {
-      job.child.kill("SIGINT");
-      await new Promise((r) => setTimeout(r, 1500));
-    }
+    await stopChild();
     const dimension = ["goal", "scope", "plan", "evidence"].includes(body.dimension) ? ["--dimension", body.dimension] : [];
     drive(["restart", from, "--run", job.run, "--reason", String(body.reason ?? "Restarted by the reader."), ...dimension, "--model", job.model, "--wait-approval", "10"]);
     return { restarted: from };
